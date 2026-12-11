@@ -26,6 +26,7 @@
 #ifndef MAGE_COMMON_IHTTPSERVER_H
 #define MAGE_COMMON_IHTTPSERVER_H
 
+#include <functional>
 #include <string>
 #include <thread>
 #include "MageTypes.h"
@@ -33,19 +34,35 @@
 
 using namespace std;
 
+struct ExternalHttpResponse {
+  int statusCode = 404;
+  bool isDirectory = false;
+  int fd = -1;
+  string mimeType;
+  string htmlBody;
+};
+
+using ExternalRequestResolver = std::function<bool(
+    const string &rawPath,
+    const string &decodedPath,
+    ExternalHttpResponse &outResponse)>;
+
 class IHttpServer {
 public:
-		static IHttpServer *     CreateInstance();
+  static IHttpServer *CreateInstance();
+  virtual ~IHttpServer() {}
+
 public:
-  virtual void               SetListenPort(Mage_UI16 port) = 0;
-  virtual Mage_UI16          GetListenPort() = 0;
-  virtual void               SetWebRoot(string webroot) = 0;
-  virtual string             GetWebRoot() = 0;
-  virtual Mage_Result        Start() = 0;
-  virtual void               Stop() = 0;
-  virtual void*              GetEventBase() = 0;
-  virtual string             ToString() = 0;
-	virtual string             GetErrorMessage() = 0;
+  virtual void SetListenPort(Mage_UI16 port) = 0;
+  virtual Mage_UI16 GetListenPort() = 0;
+  virtual void SetWebRoot(string webroot) = 0;
+  virtual string GetWebRoot() = 0;
+  virtual void SetExternalResolver(ExternalRequestResolver resolver) = 0;
+  virtual Mage_Result Start() = 0;
+  virtual void Stop() = 0;
+  virtual void *GetEventBase() = 0;
+  virtual string ToString() = 0;
+  virtual string GetErrorMessage() = 0;
 };
 
 #endif //!MAGE_COMMON_IHTTPSERVER_H

@@ -26,21 +26,58 @@
 package com.streamingnology.httpserver;
 
 import android.content.Context;
-import android.net.wifi.WifiInfo;
-import android.net.wifi.WifiManager;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.util.Enumeration;
 
 public class GetIPAddressUtil {
 
   public static String getWifiIP(Context context) {
-    String ip = null;
-    WifiManager wifiManager = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-    if (wifiManager != null && wifiManager.isWifiEnabled()) {
-      WifiInfo wifiInfo = wifiManager.getConnectionInfo();
-      int i = wifiInfo.getIpAddress();
-      ip = (i & 0xFF) + "." + ((i >> 8) & 0xFF) + "." + ((i >> 16) & 0xFF)
-              + "." + (i >> 24 & 0xFF);
+    if (context != null) {
+      ConnectivityManager cm =
+          (ConnectivityManager)
+              context.getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+      if (cm != null) {
+        Network activeNetwork = cm.getActiveNetwork();
+        if (activeNetwork != null) {
+          LinkProperties linkProperties = cm.getLinkProperties(activeNetwork);
+          if (linkProperties != null) {
+            for (LinkAddress linkAddress : linkProperties.getLinkAddresses()) {
+              InetAddress addr = linkAddress.getAddress();
+              if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+                return addr.getHostAddress();
+              }
+            }
+          }
+        }
+      }
     }
-    return ip;
-  }
 
+    try {
+      Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+      if (interfaces != null) {
+        while (interfaces.hasMoreElements()) {
+          NetworkInterface intf = interfaces.nextElement();
+          if (!intf.isUp() || intf.isLoopback()) {
+            continue;
+          }
+          Enumeration<InetAddress> addrs = intf.getInetAddresses();
+          while (addrs.hasMoreElements()) {
+            InetAddress addr = addrs.nextElement();
+            if (addr instanceof Inet4Address && !addr.isLoopbackAddress()) {
+              return addr.getHostAddress();
+            }
+          }
+        }
+      }
+    } catch (Exception ignored) {
+    }
+    return null;
+  }
 }
