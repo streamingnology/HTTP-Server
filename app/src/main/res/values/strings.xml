@@ -41,6 +41,11 @@
     <string name="parent_directory">Parent directory</string>
     <string name="storage_root_label">Internal Storage</string>
 
+    <string name="web_upload_title">Allow File Upload</string>
+    <string name="web_upload_subtitle">Let browsers on the same Wi-Fi upload files into the shared folder</string>
+    <string name="web_upload_enabled_toast">Web file upload enabled</string>
+    <string name="web_upload_disabled_toast">Web file upload disabled</string>
+
     <string name="permission_section">STORAGE PERMISSION</string>
     <string name="permission_granted">All Files Access Granted</string>
     <string name="permission_not_granted">All Files Access Needed</string>

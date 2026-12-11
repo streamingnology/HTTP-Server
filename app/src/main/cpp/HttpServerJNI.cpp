@@ -70,11 +70,14 @@ struct JniCallbackContext {
   JavaVM *jvm = nullptr;
   jobject serverGlobalRef = nullptr;
   jmethodID resolveMethodId = nullptr;
+  jmethodID uploadMethodId = nullptr;
   jfieldID statusCodeField = nullptr;
   jfieldID isDirectoryField = nullptr;
   jfieldID fdField = nullptr;
   jfieldID mimeTypeField = nullptr;
   jfieldID htmlBodyField = nullptr;
+  jfieldID uploadStatusCodeField = nullptr;
+  jfieldID uploadJsonBodyField = nullptr;
 
   ~JniCallbackContext() {
     if (serverGlobalRef != nullptr && jvm != nullptr) {
@@ -104,7 +107,7 @@ JNIEXPORT jlong JNICALL Java_com_streamingnology_httpserver_HTTPServer_nativeCre
 }
 
 JNIEXPORT void JNICALL Java_com_streamingnology_httpserver_HTTPServer_nativeOpen(
-    JNIEnv *env, jobject thiz, jlong httpServer, jstring webroot, jint port) {
+    JNIEnv *env, jobject thiz, jlong httpServer, jstring webroot, jint port, jboolean uploadEnabled) {
   IHttpServer *pHttpServer = reinterpret_cast<IHttpServer *>(httpServer);
   if (pHttpServer == nullptr || webroot == nullptr) {
     return;
@@ -118,6 +121,7 @@ JNIEXPORT void JNICALL Java_com_streamingnology_httpserver_HTTPServer_nativeOpen
 
   pHttpServer->SetWebRoot(rootStr);
   pHttpServer->SetListenPort(static_cast<Mage_UI16>(port));
+  pHttpServer->SetUploadEnabled(uploadEnabled == JNI_TRUE);
 
   if (rootStr.rfind("content://", 0) == 0) {
     auto ctx = std::make_shared<JniCallbackContext>();
@@ -128,8 +132,13 @@ JNIEXPORT void JNICALL Java_com_streamingnology_httpserver_HTTPServer_nativeOpen
     ctx->resolveMethodId = env->GetMethodID(
         serverCls,
         "resolveSafRequest",
-        "(Ljava/lang/String;Ljava/lang/String;)"
+        "(Ljava/lang/String;Ljava/lang/String;Z)"
         "Lcom/streamingnology/httpserver/SafWebRootHelper$SafHttpResult;");
+    ctx->uploadMethodId = env->GetMethodID(
+        serverCls,
+        "handleSafUploadChunk",
+        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;JJZZ[B)"
+        "Lcom/streamingnology/httpserver/SafWebRootHelper$SafUploadResult;");
     env->DeleteLocalRef(serverCls);
 
     jclass resCls = env->FindClass("com/streamingnology/httpserver/SafWebRootHelper$SafHttpResult");
@@ -142,10 +151,18 @@ JNIEXPORT void JNICALL Java_com_streamingnology_httpserver_HTTPServer_nativeOpen
       env->DeleteLocalRef(resCls);
     }
 
+    jclass upCls = env->FindClass("com/streamingnology/httpserver/SafWebRootHelper$SafUploadResult");
+    if (upCls != nullptr) {
+      ctx->uploadStatusCodeField = env->GetFieldID(upCls, "statusCode", "I");
+      ctx->uploadJsonBodyField = env->GetFieldID(upCls, "jsonBody", "Ljava/lang/String;");
+      env->DeleteLocalRef(upCls);
+    }
+
     pHttpServer->SetExternalResolver(
         [ctx](
             const std::string &rawPath,
             const std::string &decodedPath,
+            bool allowUpload,
             ExternalHttpResponse &outResp) -> bool {
           JNIEnv *tEnv = getThreadEnv(ctx->jvm);
           if (tEnv == nullptr || ctx->resolveMethodId == nullptr) {
@@ -155,7 +172,11 @@ JNIEXPORT void JNICALL Java_com_streamingnology_httpserver_HTTPServer_nativeOpen
           jstring jRaw = tEnv->NewStringUTF(rawPath.c_str());
           jstring jDecoded = tEnv->NewStringUTF(decodedPath.c_str());
           jobject jResult = tEnv->CallObjectMethod(
-              ctx->serverGlobalRef, ctx->resolveMethodId, jRaw, jDecoded);
+              ctx->serverGlobalRef,
+              ctx->resolveMethodId,
+              jRaw,
+              jDecoded,
+              allowUpload ? JNI_TRUE : JNI_FALSE);
           tEnv->DeleteLocalRef(jRaw);
           tEnv->DeleteLocalRef(jDecoded);
 
@@ -196,8 +217,86 @@ JNIEXPORT void JNICALL Java_com_streamingnology_httpserver_HTTPServer_nativeOpen
           tEnv->DeleteLocalRef(jResult);
           return true;
         });
+
+    pHttpServer->SetExternalUploadHandler(
+        [ctx](
+            const std::string &dirPath,
+            const std::string &fileName,
+            const std::string &uploadId,
+            int64_t offset,
+            int64_t totalSize,
+            bool isLast,
+            bool isCancel,
+            const char *data,
+            size_t dataLen,
+            ExternalUploadResponse &outResp) -> bool {
+          JNIEnv *tEnv = getThreadEnv(ctx->jvm);
+          if (tEnv == nullptr || ctx->uploadMethodId == nullptr) {
+            return false;
+          }
+
+          jstring jDir = tEnv->NewStringUTF(dirPath.c_str());
+          jstring jName = tEnv->NewStringUTF(fileName.c_str());
+          jstring jUploadId = tEnv->NewStringUTF(uploadId.c_str());
+          jbyteArray jData = tEnv->NewByteArray(static_cast<jsize>(dataLen));
+          if (jData != nullptr && dataLen > 0 && data != nullptr) {
+            tEnv->SetByteArrayRegion(
+                jData, 0, static_cast<jsize>(dataLen), reinterpret_cast<const jbyte *>(data));
+          }
+
+          jobject jResult = tEnv->CallObjectMethod(
+              ctx->serverGlobalRef,
+              ctx->uploadMethodId,
+              jDir,
+              jName,
+              jUploadId,
+              static_cast<jlong>(offset),
+              static_cast<jlong>(totalSize),
+              isLast ? JNI_TRUE : JNI_FALSE,
+              isCancel ? JNI_TRUE : JNI_FALSE,
+              jData);
+
+          tEnv->DeleteLocalRef(jDir);
+          tEnv->DeleteLocalRef(jName);
+          tEnv->DeleteLocalRef(jUploadId);
+          if (jData != nullptr) {
+            tEnv->DeleteLocalRef(jData);
+          }
+
+          if (tEnv->ExceptionCheck()) {
+            tEnv->ExceptionClear();
+            return false;
+          }
+          if (jResult == nullptr) {
+            return false;
+          }
+
+          outResp.statusCode = tEnv->GetIntField(jResult, ctx->uploadStatusCodeField);
+          auto jJson =
+              static_cast<jstring>(tEnv->GetObjectField(jResult, ctx->uploadJsonBodyField));
+          if (jJson != nullptr) {
+            const char *jsonChars = tEnv->GetStringUTFChars(jJson, nullptr);
+            if (jsonChars != nullptr) {
+              outResp.jsonBody.assign(jsonChars);
+              tEnv->ReleaseStringUTFChars(jJson, jsonChars);
+            }
+            tEnv->DeleteLocalRef(jJson);
+          }
+
+          tEnv->DeleteLocalRef(jResult);
+          return true;
+        });
   } else {
     pHttpServer->SetExternalResolver(nullptr);
+    pHttpServer->SetExternalUploadHandler(nullptr);
+  }
+}
+
+JNIEXPORT void JNICALL Java_com_streamingnology_httpserver_HTTPServer_nativeSetUploadEnabled(
+    JNIEnv *, jobject, jlong httpServer, jboolean enabled) {
+  IHttpServer *pHttpServer = reinterpret_cast<IHttpServer *>(httpServer);
+  if (pHttpServer != nullptr) {
+    pHttpServer->SetUploadEnabled(enabled == JNI_TRUE);
   }
 }
 
@@ -216,6 +315,7 @@ JNIEXPORT void JNICALL Java_com_streamingnology_httpserver_HTTPServer_nativeStop
   if (pHttpServer != nullptr) {
     pHttpServer->Stop();
     pHttpServer->SetExternalResolver(nullptr);
+    pHttpServer->SetExternalUploadHandler(nullptr);
     delete pHttpServer;
   }
 }

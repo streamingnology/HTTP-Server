@@ -58,12 +58,14 @@ import androidx.fragment.app.Fragment;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.materialswitch.MaterialSwitch;
 
 public class PlaceholderFragment extends Fragment {
   private static final String ARG_SECTION_NUMBER = "section_number";
   private static final String PREFS_NAME = "UserSettings";
   private static final String PREFS_ROOT = "webroot";
   private static final String PREFS_PORT = "listenport";
+  private static final String PREFS_ALLOW_UPLOAD = "allow_upload";
 
   private static final int PENDING_NONE = 0;
   private static final int PENDING_START_SERVER = 1;
@@ -71,6 +73,7 @@ public class PlaceholderFragment extends Fragment {
 
   private String serverroot = defaultStorageRoot();
   private int serverport = 8080;
+  private boolean allowUpload = false;
   private static HTTPServer httpServer = null;
 
   // MainPage views
@@ -85,6 +88,8 @@ public class PlaceholderFragment extends Fragment {
   // Settings views
   private TextView textViewWebRoot;
   private EditText editTextListenport;
+  private MaterialSwitch switchAllowUpload;
+  private boolean updatingUploadSwitch = false;
   private View permIconBg;
   private ImageView permIcon;
   private TextView tvPermissionStatus;
@@ -164,7 +169,7 @@ public class PlaceholderFragment extends Fragment {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
       return Environment.isExternalStorageManager();
     }
-    return ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE)
+    return ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE)
         == PackageManager.PERMISSION_GRANTED;
   }
 
@@ -186,7 +191,7 @@ public class PlaceholderFragment extends Fragment {
               android.R.string.cancel, (dialog, which) -> pendingPermissionAction = PENDING_NONE)
           .show();
     } else {
-      legacyReadStorageLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE);
+      legacyReadStorageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
     }
   }
 
@@ -203,7 +208,7 @@ public class PlaceholderFragment extends Fragment {
         allFilesAccessLauncher.launch(fallback);
       }
     } else {
-      legacyReadStorageLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE);
+      legacyReadStorageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
     }
   }
 
@@ -245,6 +250,7 @@ public class PlaceholderFragment extends Fragment {
       rootView = inflater.inflate(R.layout.fragment_settings, container, false);
       textViewWebRoot = rootView.findViewById(R.id.webroot2);
       editTextListenport = rootView.findViewById(R.id.listenport);
+      switchAllowUpload = rootView.findViewById(R.id.switch_allow_upload);
       permIconBg = rootView.findViewById(R.id.perm_icon_bg);
       permIcon = rootView.findViewById(R.id.perm_icon);
       tvPermissionStatus = rootView.findViewById(R.id.tv_permission_status);
@@ -258,6 +264,34 @@ public class PlaceholderFragment extends Fragment {
             savePortSetting(true);
             return false;
           });
+
+      if (switchAllowUpload != null) {
+        switchAllowUpload.setOnCheckedChangeListener(
+            (buttonView, isChecked) -> {
+              if (updatingUploadSwitch) {
+                return;
+              }
+              Context ctx = getContext();
+              allowUpload = isChecked;
+              if (ctx != null) {
+                ctx.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(PREFS_ALLOW_UPLOAD, allowUpload)
+                    .apply();
+                Toast.makeText(
+                        ctx,
+                        allowUpload
+                            ? R.string.web_upload_enabled_toast
+                            : R.string.web_upload_disabled_toast,
+                        Toast.LENGTH_SHORT)
+                    .show();
+              }
+              if (httpServer != null) {
+                httpServer.setUploadEnabled(allowUpload);
+              }
+              notifyAllTabs();
+            });
+      }
 
       rootView
           .findViewById(R.id.btn_manage_permission)
@@ -410,7 +444,7 @@ public class PlaceholderFragment extends Fragment {
     }
     showUserSettings();
     httpServer = new HTTPServer(ctx);
-    httpServer.setParameter(serverroot, serverport);
+    httpServer.setParameter(serverroot, serverport, allowUpload);
     httpServer.open();
     int result = httpServer.start();
     if (result != 0) {
@@ -478,6 +512,7 @@ public class PlaceholderFragment extends Fragment {
     }
     serverroot = savedRoot;
     serverport = userSettings.getInt(PREFS_PORT, 8080);
+    allowUpload = userSettings.getBoolean(PREFS_ALLOW_UPLOAD, false);
 
     if (textViewWebRoot != null) {
       textViewWebRoot.setText(serverroot);
@@ -487,6 +522,11 @@ public class PlaceholderFragment extends Fragment {
     }
     if (editTextListenport != null && !editTextListenport.hasFocus()) {
       editTextListenport.setText(String.valueOf(serverport));
+    }
+    if (switchAllowUpload != null && switchAllowUpload.isChecked() != allowUpload) {
+      updatingUploadSwitch = true;
+      switchAllowUpload.setChecked(allowUpload);
+      updatingUploadSwitch = false;
     }
   }
 

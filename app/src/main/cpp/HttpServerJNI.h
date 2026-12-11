@@ -43,10 +43,18 @@ JNIEXPORT jlong JNICALL Java_com_streamingnology_httpserver_HTTPServer_nativeCre
 /*
  * Class:     com_streamingnology_httpserver_HTTPServer
  * Method:    nativeOpen
- * Signature: (JLjava/lang/String;I)V
+ * Signature: (JLjava/lang/String;IZ)V
  */
 JNIEXPORT void JNICALL Java_com_streamingnology_httpserver_HTTPServer_nativeOpen
-  (JNIEnv *, jobject, jlong, jstring, jint);
+  (JNIEnv *, jobject, jlong, jstring, jint, jboolean);
+
+/*
+ * Class:     com_streamingnology_httpserver_HTTPServer
+ * Method:    nativeSetUploadEnabled
+ * Signature: (JZ)V
+ */
+JNIEXPORT void JNICALL Java_com_streamingnology_httpserver_HTTPServer_nativeSetUploadEnabled
+  (JNIEnv *, jobject, jlong, jboolean);
 
 /*
  * Class:     com_streamingnology_httpserver_HTTPServer

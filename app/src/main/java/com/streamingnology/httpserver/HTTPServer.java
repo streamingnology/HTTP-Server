@@ -31,6 +31,7 @@ public class HTTPServer {
   private final Context appContext;
   private String webroot = "";
   private int port = 8080;
+  private boolean uploadEnabled = false;
   private long nativeHTTPServer = 0;
 
   static {
@@ -42,13 +43,25 @@ public class HTTPServer {
   }
 
   public void setParameter(String webroot, int port) {
+    setParameter(webroot, port, false);
+  }
+
+  public void setParameter(String webroot, int port, boolean uploadEnabled) {
     this.webroot = webroot != null ? webroot : "";
     this.port = port;
+    this.uploadEnabled = uploadEnabled;
+  }
+
+  public void setUploadEnabled(boolean enabled) {
+    this.uploadEnabled = enabled;
+    if (nativeHTTPServer != 0) {
+      nativeSetUploadEnabled(nativeHTTPServer, enabled);
+    }
   }
 
   public void open() {
     nativeHTTPServer = nativeCreate();
-    nativeOpen(nativeHTTPServer, webroot, port);
+    nativeOpen(nativeHTTPServer, webroot, port, uploadEnabled);
   }
 
   public int start() {
@@ -76,13 +89,34 @@ public class HTTPServer {
    * Invoked from native libevent worker thread when webroot is a SAF content:// tree URI.
    */
   @SuppressWarnings("unused")
-  public SafWebRootHelper.SafHttpResult resolveSafRequest(String rawPath, String decodedPath) {
-    return SafWebRootHelper.resolve(appContext, webroot, rawPath, decodedPath);
+  public SafWebRootHelper.SafHttpResult resolveSafRequest(
+      String rawPath, String decodedPath, boolean allowUpload) {
+    return SafWebRootHelper.resolve(appContext, webroot, rawPath, decodedPath, allowUpload);
+  }
+
+  /**
+   * Invoked from native libevent worker thread for chunked uploads in SAF content:// mode.
+   */
+  @SuppressWarnings("unused")
+  public SafWebRootHelper.SafUploadResult handleSafUploadChunk(
+      String dirPath,
+      String fileName,
+      String uploadId,
+      long offset,
+      long totalSize,
+      boolean isLast,
+      boolean isCancel,
+      byte[] data) {
+    return SafWebRootHelper.handleUploadChunk(
+        appContext, webroot, dirPath, fileName, uploadId, offset, totalSize, isLast, isCancel, data);
   }
 
   private native long nativeCreate();
 
-  private native void nativeOpen(long HTTPServer, String webroot, int port);
+  private native void nativeOpen(
+      long HTTPServer, String webroot, int port, boolean uploadEnabled);
+
+  private native void nativeSetUploadEnabled(long HTTPServer, boolean enabled);
 
   private native int nativeStart(long HTTPServer);
 
