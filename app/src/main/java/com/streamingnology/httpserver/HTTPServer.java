@@ -25,22 +25,28 @@
 
 package com.streamingnology.httpserver;
 
+import android.content.Context;
+
 public class HTTPServer {
-  private String TAG = "HTTPServer";
+  private final Context appContext;
   private String webroot = "";
-  private int    port = 8080;
-  private long   nativeHTTPServer = 0;
+  private int port = 8080;
+  private long nativeHTTPServer = 0;
 
   static {
     System.loadLibrary("httpserver-jni");
   }
 
-  public void setParameter(String webroot, int port) {
-    this.webroot = webroot;
-    this.port    = port;
+  public HTTPServer(Context context) {
+    this.appContext = context != null ? context.getApplicationContext() : null;
   }
 
-  public void open () {
+  public void setParameter(String webroot, int port) {
+    this.webroot = webroot != null ? webroot : "";
+    this.port = port;
+  }
+
+  public void open() {
     nativeHTTPServer = nativeCreate();
     nativeOpen(nativeHTTPServer, webroot, port);
   }
@@ -55,6 +61,7 @@ public class HTTPServer {
   public void stop() {
     if (nativeHTTPServer != 0) {
       nativeStop(nativeHTTPServer);
+      nativeHTTPServer = 0;
     }
   }
 
@@ -65,9 +72,21 @@ public class HTTPServer {
     return "";
   }
 
+  /**
+   * Invoked from native libevent worker thread when webroot is a SAF content:// tree URI.
+   */
+  @SuppressWarnings("unused")
+  public SafWebRootHelper.SafHttpResult resolveSafRequest(String rawPath, String decodedPath) {
+    return SafWebRootHelper.resolve(appContext, webroot, rawPath, decodedPath);
+  }
+
   private native long nativeCreate();
+
   private native void nativeOpen(long HTTPServer, String webroot, int port);
-  private native int  nativeStart(long HTTPServer);
+
+  private native int nativeStart(long HTTPServer);
+
   private native void nativeStop(long HTTPServer);
+
   private native String nativeGetErrorMessage(long HTTPServer);
 }

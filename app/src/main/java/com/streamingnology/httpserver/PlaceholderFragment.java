@@ -25,290 +25,524 @@
 
 package com.streamingnology.httpserver;
 
+import static android.content.Context.MODE_PRIVATE;
+
+import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.graphics.Color;
+import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
-import android.support.v4.app.Fragment;
-import android.view.KeyEvent;
+import android.os.Environment;
+import android.provider.Settings;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.TextView;
+import android.widget.Toast;
 
-import com.google.android.gms.ads.AdRequest;
-import com.google.android.gms.ads.AdView;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.core.content.ContextCompat;
+import androidx.fragment.app.Fragment;
 
-import lib.folderpicker.FolderPicker;
-
-import static android.content.Context.MODE_PRIVATE;
-
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
 public class PlaceholderFragment extends Fragment {
-  private static final int SDCARD_PERMISSION_FOLDER = 12,
-          SDCARD_PERMISSION_FILE = 123,
-          FOLDER_PICKER_CODE = 78,
-          FILE_PICKER_CODE = 786;
-  private static String ARG_SECTION_NUMBER = "section_number";
-  private String PREFS_NAME = "UserSettings";
-  private String PREFS_ROOT = "webroot";
-  private String PREFS_PORT = "listenport";
-  private String serverroot = "/storage/emulated/0";
-  private int    serverport = 8080;
+  private static final String ARG_SECTION_NUMBER = "section_number";
+  private static final String PREFS_NAME = "UserSettings";
+  private static final String PREFS_ROOT = "webroot";
+  private static final String PREFS_PORT = "listenport";
+
+  private static final int PENDING_NONE = 0;
+  private static final int PENDING_START_SERVER = 1;
+  private static final int PENDING_PICK_FOLDER = 2;
+
+  private String serverroot = defaultStorageRoot();
+  private int serverport = 8080;
   private static HTTPServer httpServer = null;
+
+  // MainPage views
+  private View statusIconBg;
+  private ImageView statusIcon;
+  private TextView textViewStatusContent;
+  private TextView textViewStatusSubtitle;
+  private MaterialButton buttonToggleServer;
   private TextView textViewTestUri;
+  private TextView textViewMainWebRoot;
+
+  // Settings views
   private TextView textViewWebRoot;
   private EditText editTextListenport;
-  private Button   buttonStart;
-  private Button   buttonStop;
-  private TextView textViewStatusContent;
-  private Context  context;
+  private View permIconBg;
+  private ImageView permIcon;
+  private TextView tvPermissionStatus;
 
-  private AdView adView;
+  // About views
+  private View cardPrivacy;
 
-  public PlaceholderFragment() {
+  private int pendingPermissionAction = PENDING_NONE;
+  private ActivityResultLauncher<Intent> allFilesAccessLauncher;
+  private ActivityResultLauncher<String> legacyReadStorageLauncher;
+
+  public PlaceholderFragment() {}
+
+  private static String defaultStorageRoot() {
+    return Environment.getExternalStorageDirectory().getAbsolutePath();
   }
 
-  @Override
-  public void onHiddenChanged(boolean hidden) {
-    super.onHiddenChanged(hidden);
-  }
-
-  public void setContext(Context context) {
-    this.context = context;
-  }
-
-  /**
-   * Returns a new instance of this fragment for the given section
-   * number.
-   */
-  static public PlaceholderFragment newInstance(int sectionNumber, Context context) {
+  public static PlaceholderFragment newInstance(int sectionNumber) {
     PlaceholderFragment fragment = new PlaceholderFragment();
     Bundle args = new Bundle();
     args.putInt(ARG_SECTION_NUMBER, sectionNumber);
     fragment.setArguments(args);
-    fragment.setContext(context);
     return fragment;
   }
 
   @Override
-  public View onCreateView(LayoutInflater inflater, ViewGroup container,
-                           Bundle savedInstanceState) {
-    int i = getArguments().getInt(ARG_SECTION_NUMBER);
+  public void onCreate(@Nullable Bundle savedInstanceState) {
+    super.onCreate(savedInstanceState);
+
+    allFilesAccessLauncher =
+        registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> handlePermissionResult());
+
+    legacyReadStorageLauncher =
+        registerForActivityResult(
+            new ActivityResultContracts.RequestPermission(),
+            isGranted -> handlePermissionResult());
+
+    getParentFragmentManager()
+        .setFragmentResultListener(
+            FolderPickerBottomSheet.REQUEST_KEY,
+            this,
+            (requestKey, bundle) -> {
+              String selectedPath = bundle.getString(FolderPickerBottomSheet.RESULT_PATH);
+              Context ctx = getContext();
+              if (ctx != null && selectedPath != null && !selectedPath.isEmpty()) {
+                serverroot = selectedPath;
+                SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+                prefs.edit().putString(PREFS_ROOT, serverroot).apply();
+                if (httpServer != null) {
+                  stopHttpServer();
+                  startHttpServer();
+                }
+                notifyAllTabs();
+              }
+            });
+  }
+
+  private void handlePermissionResult() {
+    int action = pendingPermissionAction;
+    pendingPermissionAction = PENDING_NONE;
+    notifyAllTabs();
+
+    Context ctx = getContext();
+    if (ctx == null || !hasStorageAccess(ctx)) {
+      return;
+    }
+    if (action == PENDING_START_SERVER) {
+      startHttpServer();
+    } else if (action == PENDING_PICK_FOLDER) {
+      openFolderPickerSheet();
+    }
+  }
+
+  private boolean hasStorageAccess(Context context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      return Environment.isExternalStorageManager();
+    }
+    return ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE)
+        == PackageManager.PERMISSION_GRANTED;
+  }
+
+  private void requestStorageAccessWithDisclosure(int pendingAction) {
+    Context ctx = getContext();
+    if (ctx == null) {
+      return;
+    }
+    pendingPermissionAction = pendingAction;
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      new MaterialAlertDialogBuilder(ctx)
+          .setTitle(R.string.all_files_permission_title)
+          .setMessage(R.string.all_files_permission_message)
+          .setPositiveButton(
+              R.string.grant_permission,
+              (dialog, which) -> launchAllFilesPermissionSettings(ctx))
+          .setNegativeButton(
+              android.R.string.cancel, (dialog, which) -> pendingPermissionAction = PENDING_NONE)
+          .show();
+    } else {
+      legacyReadStorageLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE);
+    }
+  }
+
+  private void launchAllFilesPermissionSettings(Context ctx) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      try {
+        Intent intent =
+            new Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:" + ctx.getPackageName()));
+        allFilesAccessLauncher.launch(intent);
+      } catch (Exception e) {
+        Intent fallback = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+        allFilesAccessLauncher.launch(fallback);
+      }
+    } else {
+      legacyReadStorageLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE);
+    }
+  }
+
+  @Override
+  public View onCreateView(
+      @NonNull LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
+    int section = getArguments() != null ? getArguments().getInt(ARG_SECTION_NUMBER, 1) : 1;
     View rootView;
-    if (i == 1) {
+
+    if (section == 1) {
       rootView = inflater.inflate(R.layout.fragment_mainpage, container, false);
-      buttonStart = rootView.findViewById(R.id.start);
-      buttonStart.setOnClickListener(onClickListener);
-      buttonStop = rootView.findViewById(R.id.stop);
-      buttonStop.setOnClickListener(onClickListener);
+      statusIconBg = rootView.findViewById(R.id.status_icon_bg);
+      statusIcon = rootView.findViewById(R.id.status_icon);
       textViewStatusContent = rootView.findViewById(R.id.statuscontent);
+      textViewStatusSubtitle = rootView.findViewById(R.id.status_subtitle);
+      buttonToggleServer = rootView.findViewById(R.id.btn_toggle_server);
       textViewTestUri = rootView.findViewById(R.id.testuri);
-      updateStatus();
-      showUserSettings();
-      showTestUri();
-    } else if (i == 2) {
+      textViewMainWebRoot = rootView.findViewById(R.id.main_webroot_summary);
+
+      buttonToggleServer.setOnClickListener(
+          v -> {
+            if (httpServer == null) {
+              Context ctx = getContext();
+              if (ctx != null && !hasStorageAccess(ctx)) {
+                requestStorageAccessWithDisclosure(PENDING_START_SERVER);
+                return;
+              }
+              startHttpServer();
+            } else {
+              stopHttpServer();
+            }
+          });
+
+      rootView.findViewById(R.id.btn_copy_url).setOnClickListener(v -> copyServerUrl());
+      rootView.findViewById(R.id.btn_open_url).setOnClickListener(v -> openServerUrlInBrowser());
+      rootView.findViewById(R.id.btn_main_change_folder).setOnClickListener(v -> onPickFolderClicked());
+      rootView.findViewById(R.id.row_quick_folder).setOnClickListener(v -> onPickFolderClicked());
+    } else if (section == 2) {
       rootView = inflater.inflate(R.layout.fragment_settings, container, false);
       textViewWebRoot = rootView.findViewById(R.id.webroot2);
-      textViewWebRoot.setClickable(true);
-      textViewWebRoot.setOnClickListener(onWebRootClickListener);
       editTextListenport = rootView.findViewById(R.id.listenport);
-      editTextListenport.setOnEditorActionListener(new TextView.OnEditorActionListener() {
-        @Override
-        public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
-          saveUserSettings();
-          return false;
-        }
-      });
-      editTextListenport.setOnFocusChangeListener(new TextView.OnFocusChangeListener() {
+      permIconBg = rootView.findViewById(R.id.perm_icon_bg);
+      permIcon = rootView.findViewById(R.id.perm_icon);
+      tvPermissionStatus = rootView.findViewById(R.id.tv_permission_status);
 
-        @Override
-        public void onFocusChange(View v, boolean hasFocus) {
-          saveUserSettings();
-        }
-      });
-      showUserSettings();
-    } else if (i == 3) {
-      rootView = inflater.inflate(R.layout.fragment_about, container, false);
+      textViewWebRoot.setOnClickListener(v -> onPickFolderClicked());
+      rootView.findViewById(R.id.btn_pick_folder).setOnClickListener(v -> onPickFolderClicked());
+
+      rootView.findViewById(R.id.btn_save_port).setOnClickListener(v -> savePortSetting(true));
+      editTextListenport.setOnEditorActionListener(
+          (v, actionId, event) -> {
+            savePortSetting(true);
+            return false;
+          });
+
+      rootView
+          .findViewById(R.id.btn_manage_permission)
+          .setOnClickListener(
+              v -> {
+                Context ctx = getContext();
+                if (ctx != null) {
+                  launchAllFilesPermissionSettings(ctx);
+                }
+              });
     } else {
       rootView = inflater.inflate(R.layout.fragment_about, container, false);
+      cardPrivacy = rootView.findViewById(R.id.card_privacy);
+
+      rootView
+          .findViewById(R.id.row_libevent)
+          .setOnClickListener(v -> openExternalUrl("https://libevent.org"));
+      rootView
+          .findViewById(R.id.row_rapidjson)
+          .setOnClickListener(v -> openExternalUrl("https://github.com/Tencent/rapidjson"));
+      rootView
+          .findViewById(R.id.row_github)
+          .setOnClickListener(v -> openExternalUrl("https://github.com/streamingnology/HTTP-Server"));
+
+      View btnPrivacy = rootView.findViewById(R.id.btn_privacy_settings);
+      if (btnPrivacy != null) {
+        btnPrivacy.setOnClickListener(
+            v -> {
+              Activity activity = getActivity();
+              if (activity != null) {
+                GoogleMobileAdsConsentManager.getInstance(activity)
+                    .showPrivacyOptionsForm(activity, formError -> updatePrivacyVisibility());
+              }
+            });
+      }
     }
 
-    adView = rootView.findViewById(R.id.ad_view);
-    AdRequest adRequest = new AdRequest.Builder().build();
-    adView.loadAd(adRequest);
-
+    refreshUiState();
     return rootView;
   }
 
-  /** Called when leaving the activity */
-  @Override
-  public void onPause() {
-    if (adView != null) {
-      adView.pause();
-    }
-    super.onPause();
+  public void refreshUiState() {
+    showUserSettings();
+    showTestUri();
+    updateStatus();
+    updatePermissionCard();
+    updatePrivacyVisibility();
   }
 
-  /** Called when returning to the activity */
+  private void notifyAllTabs() {
+    Activity activity = getActivity();
+    if (activity instanceof MainActivity) {
+      ((MainActivity) activity).notifyFragmentsUpdated();
+    } else {
+      refreshUiState();
+    }
+  }
+
+  private void onPickFolderClicked() {
+    Context ctx = getContext();
+    if (ctx == null) {
+      return;
+    }
+    if (!hasStorageAccess(ctx)) {
+      requestStorageAccessWithDisclosure(PENDING_PICK_FOLDER);
+      return;
+    }
+    openFolderPickerSheet();
+  }
+
+  private void openFolderPickerSheet() {
+    showUserSettings();
+    FolderPickerBottomSheet sheet = FolderPickerBottomSheet.newInstance(serverroot);
+    sheet.show(getParentFragmentManager(), "FolderPickerBottomSheet");
+  }
+
+  private void copyServerUrl() {
+    Context ctx = getContext();
+    if (ctx == null || textViewTestUri == null) {
+      return;
+    }
+    String url = textViewTestUri.getText().toString();
+    ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+    if (cm != null) {
+      cm.setPrimaryClip(ClipData.newPlainText("HTTP Server URL", url));
+      Toast.makeText(ctx, R.string.url_copied, Toast.LENGTH_SHORT).show();
+    }
+  }
+
+  private void openServerUrlInBrowser() {
+    if (textViewTestUri == null) {
+      return;
+    }
+    openExternalUrl(textViewTestUri.getText().toString());
+  }
+
+  private void openExternalUrl(String url) {
+    Context ctx = getContext();
+    if (ctx == null || url == null || url.isEmpty()) {
+      return;
+    }
+    try {
+      startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+    } catch (Exception ignored) {
+    }
+  }
+
+  private void updatePrivacyVisibility() {
+    if (cardPrivacy == null) {
+      return;
+    }
+    Context ctx = getContext();
+    if (ctx != null && GoogleMobileAdsConsentManager.getInstance(ctx).isPrivacyOptionsRequired()) {
+      cardPrivacy.setVisibility(View.VISIBLE);
+    } else {
+      cardPrivacy.setVisibility(View.GONE);
+    }
+  }
+
+  private void updatePermissionCard() {
+    Context ctx = getContext();
+    if (ctx == null || tvPermissionStatus == null || permIconBg == null || permIcon == null) {
+      return;
+    }
+    if (hasStorageAccess(ctx)) {
+      tvPermissionStatus.setText(R.string.permission_granted);
+      permIconBg.setBackgroundTintList(
+          ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.statusRunningBg)));
+      permIcon.setImageTintList(
+          ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.statusRunningText)));
+    } else {
+      tvPermissionStatus.setText(R.string.permission_not_granted);
+      permIconBg.setBackgroundTintList(
+          ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.warningBg)));
+      permIcon.setImageTintList(
+          ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.warningText)));
+    }
+  }
+
   @Override
   public void onResume() {
     super.onResume();
-    if (adView != null) {
-      adView.resume();
-    }
+    refreshUiState();
   }
 
-  /** Called before the activity is destroyed */
-  @Override
-  public void onDestroy() {
-    if (adView != null) {
-      adView.destroy();
+  private void startHttpServer() {
+    Context ctx = getContext();
+    if (ctx == null || httpServer != null) {
+      return;
     }
-    super.onDestroy();
+    showUserSettings();
+    httpServer = new HTTPServer(ctx);
+    httpServer.setParameter(serverroot, serverport);
+    httpServer.open();
+    int result = httpServer.start();
+    if (result != 0) {
+      String err = httpServer.getErrorMessage();
+      new MaterialAlertDialogBuilder(ctx)
+          .setMessage(err)
+          .setPositiveButton(android.R.string.ok, null)
+          .show();
+      httpServer.stop();
+      httpServer = null;
+    }
+    notifyAllTabs();
   }
 
-  private View.OnClickListener onClickListener = new View.OnClickListener() {
-    @Override
-    public void onClick(View view) {
-      switch (view.getId()) {
-        case R.id.start: {
-          if (httpServer == null) {
-            showUserSettings();
-            httpServer = new HTTPServer();
-            httpServer.setParameter(serverroot, serverport);
-            httpServer.open();
-            int result = httpServer.start();
-            if (result != 0) {
-              String err = httpServer.getErrorMessage();
-              AlertDialog.Builder alertDialogBuilder=new AlertDialog.Builder(context);
-              AlertDialog alertDialog = alertDialogBuilder.create();
-              alertDialog.setMessage(err);
-              alertDialog.show();
-
-              httpServer.stop();
-              httpServer = null;
-            } else {
-              showTestUri();
-              saveUserSettings();
-              updateStatus();
-            }
-          }
-          break;
-        }
-        case R.id.stop: {
-          if (httpServer != null) {
-            httpServer.stop();
-            httpServer = null;
-          }
-          updateStatus();
-          break;
-        }
-        default: {
-          break;
-        }
-      }
+  private void stopHttpServer() {
+    if (httpServer != null) {
+      httpServer.stop();
+      httpServer = null;
     }
-  };
-
-  private TextView.OnClickListener onWebRootClickListener = new TextView.OnClickListener() {
-
-    @Override
-    public void onClick(View v) {
-      Intent intent = new Intent(context, FolderPicker.class);
-      startActivityForResult(intent, FOLDER_PICKER_CODE);
-    }
-  };
-
-  public void onActivityResult(int requestCode, int resultCode, Intent intent) {
-    if (requestCode == FOLDER_PICKER_CODE && resultCode == Activity.RESULT_OK) {
-      String folderLocation = intent.getExtras().getString("data");
-      textViewWebRoot.setText(folderLocation);
-      saveUserSettings();
-    }
+    notifyAllTabs();
   }
 
-  private void saveUserSettings() {
-    SharedPreferences userSettings = context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-    SharedPreferences.OnSharedPreferenceChangeListener changeListener = new SharedPreferences.OnSharedPreferenceChangeListener() {
-
-      @Override
-      public void onSharedPreferenceChanged(SharedPreferences preferences, String key) {
-      }
-    };
-    userSettings.registerOnSharedPreferenceChangeListener(changeListener);
-    SharedPreferences.Editor editor = userSettings.edit();
-    if (textViewWebRoot != null) {
-      String root = textViewWebRoot.getText().toString();
-      if (!root.isEmpty()) {
-        editor.putString(PREFS_ROOT, root);
-      }
+  private void savePortSetting(boolean showFeedback) {
+    Context ctx = getContext();
+    if (ctx == null || editTextListenport == null) {
+      return;
     }
-    if (editTextListenport != null) {
-      try {
-        int port = Integer.parseInt(editTextListenport.getText().toString());
-        if (port <= 0 || port >=65535) {
-          port = 8080;
-          editTextListenport.setText(String.valueOf(port));
-          AlertDialog.Builder alertDialogBuilder=new AlertDialog.Builder(context);
-          AlertDialog alertDialog = alertDialogBuilder.create();
-          alertDialog.setMessage("Invalid Port, please input number between 0 and 65535");
-          alertDialog.show();
-        }
-        editor.putInt(PREFS_PORT, port);
-      } catch (Exception e) {
-
+    SharedPreferences userSettings = ctx.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+    try {
+      int port = Integer.parseInt(editTextListenport.getText().toString().trim());
+      if (port <= 0 || port >= 65535) {
+        port = 8080;
+        editTextListenport.setText(String.valueOf(port));
+        new MaterialAlertDialogBuilder(ctx)
+            .setMessage("Invalid Port, please input number between 1 and 65534")
+            .setPositiveButton(android.R.string.ok, null)
+            .show();
       }
+      boolean changed = (port != serverport);
+      serverport = port;
+      userSettings.edit().putInt(PREFS_PORT, port).apply();
+      if (changed && httpServer != null) {
+        stopHttpServer();
+        startHttpServer();
+      } else {
+        notifyAllTabs();
+      }
+      if (showFeedback) {
+        Toast.makeText(ctx, R.string.port_saved, Toast.LENGTH_SHORT).show();
+      }
+    } catch (Exception ignored) {
     }
-    editor.apply();
   }
 
   private void showUserSettings() {
-    SharedPreferences userSettings = context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-    String root = serverroot;
-    int    port = serverport;
-    if (userSettings != null) {
-      root = userSettings.getString(PREFS_ROOT, serverroot);
-      port = userSettings.getInt(PREFS_PORT, serverport);
+    Context ctx = getContext();
+    if (ctx == null) {
+      return;
     }
-    serverroot = root;
-    serverport = port;
+    SharedPreferences userSettings = ctx.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+    String savedRoot = userSettings.getString(PREFS_ROOT, defaultStorageRoot());
+    if (savedRoot == null || savedRoot.isEmpty() || savedRoot.startsWith("content://")) {
+      savedRoot = defaultStorageRoot();
+      userSettings.edit().putString(PREFS_ROOT, savedRoot).apply();
+    }
+    serverroot = savedRoot;
+    serverport = userSettings.getInt(PREFS_PORT, 8080);
+
     if (textViewWebRoot != null) {
-      textViewWebRoot.setText(root);
+      textViewWebRoot.setText(serverroot);
     }
-    if (editTextListenport != null) {
-      editTextListenport.setText(String.valueOf(port));
+    if (textViewMainWebRoot != null) {
+      textViewMainWebRoot.setText(serverroot);
+    }
+    if (editTextListenport != null && !editTextListenport.hasFocus()) {
+      editTextListenport.setText(String.valueOf(serverport));
     }
   }
 
   private void showTestUri() {
-    if (textViewTestUri != null) {
-      String ip = GetIPAddressUtil.getWifiIP(context);
+    Context ctx = getContext();
+    if (textViewTestUri != null && ctx != null) {
+      String ip = GetIPAddressUtil.getWifiIP(ctx);
       if (ip == null) {
         ip = "127.0.0.1";
       }
-      String testuri = "http://" + ip + ":" + String.valueOf(serverport);
+      String testuri = "http://" + ip + ":" + serverport;
       textViewTestUri.setText(testuri);
     }
   }
 
   private void updateStatus() {
+    Context ctx = getContext();
+    if (ctx == null || buttonToggleServer == null || textViewStatusContent == null) {
+      return;
+    }
     if (httpServer == null) {
-      buttonStart.setEnabled(true);
-      buttonStop.setEnabled(false);
-      textViewStatusContent.setTextColor(Color.RED);
       textViewStatusContent.setText(R.string.stopped);
+      textViewStatusContent.setTextColor(ContextCompat.getColor(ctx, R.color.statusStoppedText));
+      textViewStatusContent.setBackgroundTintList(
+          ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.statusStoppedBg)));
+      if (textViewStatusSubtitle != null) {
+        textViewStatusSubtitle.setText(R.string.server_stopped_hint);
+      }
+      if (statusIconBg != null && statusIcon != null) {
+        statusIconBg.setBackgroundTintList(
+            ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.statusStoppedIconBg)));
+        statusIcon.setImageTintList(
+            ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.statusStoppedIconTint)));
+      }
+      buttonToggleServer.setText(R.string.start_server);
+      buttonToggleServer.setIconResource(R.drawable.ic_play);
+      buttonToggleServer.setBackgroundTintList(
+          ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.colorPrimary)));
     } else {
-      buttonStart.setEnabled(false);
-      buttonStop.setEnabled(true);
-      textViewStatusContent.setTextColor(Color.GREEN);
       textViewStatusContent.setText(R.string.running);
+      textViewStatusContent.setTextColor(ContextCompat.getColor(ctx, R.color.statusRunningText));
+      textViewStatusContent.setBackgroundTintList(
+          ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.statusRunningBg)));
+      if (textViewStatusSubtitle != null) {
+        textViewStatusSubtitle.setText(R.string.server_running_hint);
+      }
+      if (statusIconBg != null && statusIcon != null) {
+        statusIconBg.setBackgroundTintList(
+            ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.statusRunningIconBg)));
+        statusIcon.setImageTintList(
+            ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.statusRunningText)));
+      }
+      buttonToggleServer.setText(R.string.stop_server);
+      buttonToggleServer.setIconResource(R.drawable.ic_stop);
+      buttonToggleServer.setBackgroundTintList(
+          ColorStateList.valueOf(ContextCompat.getColor(ctx, R.color.dangerColor)));
     }
   }
-
 }

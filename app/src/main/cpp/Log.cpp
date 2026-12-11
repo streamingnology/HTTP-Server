@@ -23,7 +23,7 @@
 | OFTWARE.
  ******************************************************************************/
 
-#include "log.h"
+#include "Log.h"
 
 void log_print_verbose(const char *TAG, const char *fmt, ...) {
 	if (LEVEL <= VERBOSE) {

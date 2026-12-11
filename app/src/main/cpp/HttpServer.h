@@ -39,39 +39,43 @@ extern "C" {
   #include <event2/util.h>
 }
 
-//static struct event_base *base = NULL;
-
 using namespace std;
-class HttpServer: public IHttpServer
-{
+
+class HttpServer : public IHttpServer {
 public:
-    HttpServer();
-    ~HttpServer();
+  HttpServer();
+  ~HttpServer() override;
 
 public:
-		void               SetListenPort(Mage_UI16 port);
-		Mage_UI16          GetListenPort();
-		void               SetWebRoot(string webroot);
-		string             GetWebRoot();
-		Mage_Result        Start();
-		void               Stop();
-		void*              GetEventBase();
-		string             ToString();
-		string             GetErrorMessage();
+  void SetListenPort(Mage_UI16 port) override;
+  Mage_UI16 GetListenPort() override;
+  void SetWebRoot(string webroot) override;
+  string GetWebRoot() override;
+  void SetExternalResolver(ExternalRequestResolver resolver) override;
+  Mage_Result Start() override;
+  void Stop() override;
+  void *GetEventBase() override;
+  string ToString() override;
+  string GetErrorMessage() override;
+
 public:
-		static void        onHttpRequest(struct evhttp_request *req, void *arg);
+  static void onHttpRequest(struct evhttp_request *req, void *arg);
 
 private:
-		void               makeErrorMessage(int errid, string how, string howto);
+  void makeErrorMessage(int errid, string how, string howto);
+
 private:
-		Mage_UI16                  listenPort;
-		string                     webroot;
-		struct event_base          *base;
-		struct evhttp              *http;
-		struct evhttp_bound_socket *handle;
-		thread                     *httpServerThread;
-		static const char          *TAG;
-		string                     err;
+  Mage_UI16 listenPort;
+  string webroot;
+  ExternalRequestResolver externalResolver;
+  struct event_base *base;
+  struct evhttp *http;
+  struct evhttp_bound_socket *handle;
+  int wakeupFd;
+  struct event *wakeupEvent;
+  thread *httpServerThread;
+  static const char *TAG;
+  string err;
 };
 
 #endif //!MAGE_COMMON_HTTPSERVER_H

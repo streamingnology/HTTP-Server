@@ -25,132 +25,212 @@
 
 package com.streamingnology.httpserver;
 
-import android.Manifest;
-import android.content.Context;
-import android.content.pm.PackageManager;
-import android.os.Build;
-import android.support.design.widget.TabLayout;
-import android.support.v4.app.ActivityCompat;
-import android.support.v4.content.ContextCompat;
-import android.support.v7.app.AppCompatActivity;
-
-import android.support.v4.app.Fragment;
-import android.support.v4.app.FragmentManager;
-import android.support.v4.app.FragmentPagerAdapter;
-import android.support.v4.view.ViewPager;
+import android.content.res.Configuration;
 import android.os.Bundle;
-import android.view.Menu;
-import android.view.MenuItem;
+import android.view.View;
 
+import androidx.annotation.NonNull;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.fragment.app.Fragment;
+import androidx.fragment.app.FragmentManager;
+import androidx.fragment.app.FragmentPagerAdapter;
+import androidx.viewpager.widget.ViewPager;
+
+import com.google.android.gms.ads.AdRequest;
+import com.google.android.gms.ads.AdView;
 import com.google.android.gms.ads.MobileAds;
+import com.google.android.material.bottomnavigation.BottomNavigationView;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends AppCompatActivity {
 
-  /**
-   * The {@link android.support.v4.view.PagerAdapter} that will provide
-   * fragments for each of the sections. We use a
-   * {@link FragmentPagerAdapter} derivative, which will keep every
-   * loaded fragment in memory. If this becomes too memory intensive, it
-   * may be best to switch to a
-   * {@link android.support.v4.app.FragmentStatePagerAdapter}.
-   */
-  private SectionsPagerAdapter mSectionsPagerAdapter;
-
-  /**
-   * The {@link ViewPager} that will host the section contents.
-   */
   private ViewPager mViewPager;
+  private BottomNavigationView bottomNav;
+  private AdView adView;
+  private boolean adLoaded = false;
 
-  private Context mContext = null;
+  private GoogleMobileAdsConsentManager googleMobileAdsConsentManager;
+  private final AtomicBoolean isMobileAdsInitializeCalled = new AtomicBoolean(false);
+  private volatile boolean adsReady = false;
 
   @Override
   protected void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
+    WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
     setContentView(R.layout.activity_main);
 
-    mContext = this;
-    MobileAds.initialize(this, "ca-app-pub-0143974411186089~9065287994");
-    // Create the adapter that will return a fragment for each of the three
-    // primary sections of the activity.
-    mSectionsPagerAdapter = new SectionsPagerAdapter(getSupportFragmentManager());
+    boolean isNightMode =
+        (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+            == Configuration.UI_MODE_NIGHT_YES;
+    WindowInsetsControllerCompat insetsController =
+        WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+    if (insetsController != null) {
+      insetsController.setAppearanceLightStatusBars(!isNightMode);
+      insetsController.setAppearanceLightNavigationBars(!isNightMode);
+    }
 
-    // Set up the ViewPager with the sections adapter.
+    setupEdgeToEdgeInsets();
+
+    SectionsPagerAdapter pagerAdapter =
+        new SectionsPagerAdapter(
+            getSupportFragmentManager(),
+            FragmentPagerAdapter.BEHAVIOR_RESUME_ONLY_CURRENT_FRAGMENT);
+
     mViewPager = findViewById(R.id.container);
-    mViewPager.setAdapter(mSectionsPagerAdapter);
+    mViewPager.setOffscreenPageLimit(2);
+    mViewPager.setAdapter(pagerAdapter);
 
-    TabLayout tabLayout = findViewById(R.id.tabs);
+    bottomNav = findViewById(R.id.bottom_nav);
+    bottomNav.setOnItemSelectedListener(
+        item -> {
+          int id = item.getItemId();
+          if (id == R.id.nav_server) {
+            mViewPager.setCurrentItem(0, true);
+            return true;
+          } else if (id == R.id.nav_settings) {
+            mViewPager.setCurrentItem(1, true);
+            return true;
+          } else if (id == R.id.nav_about) {
+            mViewPager.setCurrentItem(2, true);
+            return true;
+          }
+          return false;
+        });
 
-    mViewPager.addOnPageChangeListener(new TabLayout.TabLayoutOnPageChangeListener(tabLayout));
-    tabLayout.addOnTabSelectedListener(new TabLayout.ViewPagerOnTabSelectedListener(mViewPager));
+    mViewPager.addOnPageChangeListener(
+        new ViewPager.SimpleOnPageChangeListener() {
+          @Override
+          public void onPageSelected(int position) {
+            if (position == 0) {
+              bottomNav.setSelectedItemId(R.id.nav_server);
+            } else if (position == 1) {
+              bottomNav.setSelectedItemId(R.id.nav_settings);
+            } else if (position == 2) {
+              bottomNav.setSelectedItemId(R.id.nav_about);
+            }
+          }
+        });
 
-    if (!storagePermissionAvailable()) {
-      ActivityCompat.requestPermissions(this,
-              new String[]{Manifest.permission.READ_EXTERNAL_STORAGE},
-              0);
+    adView = findViewById(R.id.ad_view);
+
+    googleMobileAdsConsentManager =
+        GoogleMobileAdsConsentManager.getInstance(getApplicationContext());
+    googleMobileAdsConsentManager.gatherConsent(
+        this,
+        consentError -> {
+          if (googleMobileAdsConsentManager.canRequestAds()) {
+            initializeMobileAdsSdk();
+          }
+          notifyFragmentsUpdated();
+        });
+
+    if (googleMobileAdsConsentManager.canRequestAds()) {
+      initializeMobileAdsSdk();
     }
   }
 
+  private void setupEdgeToEdgeInsets() {
+    final View appBar = findViewById(R.id.appbar);
+    final View navBar = findViewById(R.id.bottom_nav);
 
-  @Override
-  public boolean onCreateOptionsMenu(Menu menu) {
-    // Inflate the menu; this adds items to the action bar if it is present.
-    getMenuInflater().inflate(R.menu.menu_main, menu);
-    return true;
+    ViewCompat.setOnApplyWindowInsetsListener(
+        findViewById(R.id.main_content),
+        (v, windowInsets) -> {
+          Insets bars =
+              windowInsets.getInsets(
+                  WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+          appBar.setPadding(bars.left, bars.top, bars.right, 0);
+          navBar.setPadding(bars.left, 0, bars.right, bars.bottom);
+          return windowInsets;
+        });
   }
 
-  @Override
-  public boolean onOptionsItemSelected(MenuItem item) {
-    // Handle action bar item clicks here. The action bar will
-    // automatically handle clicks on the Home/Up button, so long
-    // as you specify a parent activity in AndroidManifest.xml.
-
-    return super.onOptionsItemSelected(item);
+  private void initializeMobileAdsSdk() {
+    if (isMobileAdsInitializeCalled.getAndSet(true)) {
+      return;
+    }
+    new Thread(
+            () ->
+                MobileAds.initialize(
+                    getApplicationContext(),
+                    initializationStatus ->
+                        runOnUiThread(
+                            () -> {
+                              adsReady = true;
+                              maybeLoadBannerAd();
+                              notifyFragmentsUpdated();
+                            })))
+        .start();
   }
 
-  /**
-   * A {@link FragmentPagerAdapter} that returns a fragment corresponding to
-   * one of the sections/tabs/pages.
-   */
-  public class SectionsPagerAdapter extends FragmentPagerAdapter {
-
-    public SectionsPagerAdapter(FragmentManager fm) {
-      super(fm);
+  private void maybeLoadBannerAd() {
+    if (adView == null || adLoaded || !adsReady) {
+      return;
     }
-
-    @Override
-    public Fragment getItem(int position) {
-      // getItem is called to instantiate the fragment for the given page.
-      // Return a PlaceholderFragment (defined as a static inner class below).
-      return PlaceholderFragment.newInstance(position + 1, mContext);
-    }
-
-    @Override
-    public int getCount() {
-      // Show 3 total pages.
-      return 3;
+    if (googleMobileAdsConsentManager != null && googleMobileAdsConsentManager.canRequestAds()) {
+      adLoaded = true;
+      adView.loadAd(new AdRequest.Builder().build());
     }
   }
 
-  boolean storagePermissionAvailable() {
-    if (Build.VERSION.SDK_INT < 23) {
-      return true;
-    } else {
-      if (ContextCompat.checkSelfPermission(this,
-              Manifest.permission.WRITE_EXTERNAL_STORAGE)
-              != PackageManager.PERMISSION_GRANTED) {
-        return false;
-      } else {
-        return true;
+  public void notifyFragmentsUpdated() {
+    if (isFinishing() || isDestroyed()) {
+      return;
+    }
+    for (Fragment fragment : getSupportFragmentManager().getFragments()) {
+      if (fragment instanceof PlaceholderFragment) {
+        ((PlaceholderFragment) fragment).refreshUiState();
       }
     }
   }
 
   @Override
-  public void onRequestPermissionsResult(int requestCode, String permissions[], int[] grantResults) {
-    if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+  protected void onPause() {
+    if (adView != null) {
+      adView.pause();
+    }
+    super.onPause();
+  }
 
-    } else {
-      this.finish();
+  @Override
+  protected void onResume() {
+    super.onResume();
+    maybeLoadBannerAd();
+    if (adView != null) {
+      adView.resume();
+    }
+  }
+
+  @Override
+  protected void onDestroy() {
+    if (adView != null) {
+      adView.destroy();
+    }
+    super.onDestroy();
+  }
+
+  @SuppressWarnings("deprecation")
+  public static class SectionsPagerAdapter extends FragmentPagerAdapter {
+
+    public SectionsPagerAdapter(@NonNull FragmentManager fm, int behavior) {
+      super(fm, behavior);
+    }
+
+    @NonNull
+    @Override
+    public Fragment getItem(int position) {
+      return PlaceholderFragment.newInstance(position + 1);
+    }
+
+    @Override
+    public int getCount() {
+      return 3;
     }
   }
 }

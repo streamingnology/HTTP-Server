@@ -1,6 +1,34 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="colorPrimary">#3F51B5</color>
-    <color name="colorPrimaryDark">#303F9F</color>
-    <color name="colorAccent">#FF4081</color>
+    <color name="colorPrimary">#2563EB</color>
+    <color name="colorPrimaryDark">#1D4ED8</color>
+    <color name="colorAccent">#2563EB</color>
+
+    <color name="surfaceBackground">#F6F8FB</color>
+    <color name="cardSurface">#FFFFFF</color>
+    <color name="cardStroke">#E2E8F0</color>
+    <color name="dividerColor">#E2E8F0</color>
+    <color name="codeChipBackground">#F1F5F9</color>
+
+    <color name="textPrimary">#0F172A</color>
+    <color name="textSecondary">#64748B</color>
+
+    <color name="primaryContainer">#DBEAFE</color>
+    <color name="onPrimaryContainer">#1E40AF</color>
+
+    <color name="statusRunningBg">#DCFCE7</color>
+    <color name="statusRunningText">#15803D</color>
+    <color name="statusRunningIconBg">#BBF7D0</color>
+
+    <color name="statusStoppedBg">#FEE2E2</color>
+    <color name="statusStoppedText">#B91C1C</color>
+    <color name="statusStoppedIconBg">#F1F5F9</color>
+    <color name="statusStoppedIconTint">#64748B</color>
+
+    <color name="dangerColor">#DC2626</color>
+    <color name="folderIconBg">#FEF3C7</color>
+    <color name="folderIconTint">#D97706</color>
+
+    <color name="warningBg">#FEF3C7</color>
+    <color name="warningText">#B45309</color>
 </resources>
