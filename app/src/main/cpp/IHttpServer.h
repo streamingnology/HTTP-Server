@@ -42,10 +42,28 @@ struct ExternalHttpResponse {
   string htmlBody;
 };
 
+struct ExternalUploadResponse {
+  int statusCode = 500;
+  string jsonBody;
+};
+
 using ExternalRequestResolver = std::function<bool(
     const string &rawPath,
     const string &decodedPath,
+    bool uploadEnabled,
     ExternalHttpResponse &outResponse)>;
+
+using ExternalUploadHandler = std::function<bool(
+    const string &dirPath,
+    const string &fileName,
+    const string &uploadId,
+    int64_t offset,
+    int64_t totalSize,
+    bool isLast,
+    bool isCancel,
+    const char *data,
+    size_t dataLen,
+    ExternalUploadResponse &outResponse)>;
 
 class IHttpServer {
 public:
@@ -57,7 +75,10 @@ public:
   virtual Mage_UI16 GetListenPort() = 0;
   virtual void SetWebRoot(string webroot) = 0;
   virtual string GetWebRoot() = 0;
+  virtual void SetUploadEnabled(bool enabled) = 0;
+  virtual bool IsUploadEnabled() = 0;
   virtual void SetExternalResolver(ExternalRequestResolver resolver) = 0;
+  virtual void SetExternalUploadHandler(ExternalUploadHandler handler) = 0;
   virtual Mage_Result Start() = 0;
   virtual void Stop() = 0;
   virtual void *GetEventBase() = 0;

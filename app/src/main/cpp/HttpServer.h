@@ -26,6 +26,7 @@
 #ifndef MAGE_COMMON_HTTPSERVER_H
 #define MAGE_COMMON_HTTPSERVER_H
 
+#include <atomic>
 #include <string>
 #include <thread>
 #include "MageTypes.h"
@@ -51,7 +52,10 @@ public:
   Mage_UI16 GetListenPort() override;
   void SetWebRoot(string webroot) override;
   string GetWebRoot() override;
+  void SetUploadEnabled(bool enabled) override;
+  bool IsUploadEnabled() override;
   void SetExternalResolver(ExternalRequestResolver resolver) override;
+  void SetExternalUploadHandler(ExternalUploadHandler handler) override;
   Mage_Result Start() override;
   void Stop() override;
   void *GetEventBase() override;
@@ -62,12 +66,15 @@ public:
   static void onHttpRequest(struct evhttp_request *req, void *arg);
 
 private:
+  void handleUploadRequest(struct evhttp_request *req, struct evhttp_uri *decoded);
   void makeErrorMessage(int errid, string how, string howto);
 
 private:
   Mage_UI16 listenPort;
   string webroot;
+  std::atomic<bool> uploadEnabled;
   ExternalRequestResolver externalResolver;
+  ExternalUploadHandler externalUploadHandler;
   struct event_base *base;
   struct evhttp *http;
   struct evhttp_bound_socket *handle;

@@ -10,6 +10,9 @@ import android.webkit.MimeTypeMap;
 
 import androidx.documentfile.provider.DocumentFile;
 
+import org.json.JSONObject;
+
+import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -17,14 +20,29 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Resolves HTTP GET requests against an Android Storage Access Framework (SAF)
- * document tree URI granted via Intent.ACTION_OPEN_DOCUMENT_TREE.
+ * Resolves HTTP GET and chunked upload POST requests against an Android Storage Access Framework
+ * (SAF) document tree URI granted via Intent.ACTION_OPEN_DOCUMENT_TREE.
  */
 public final class SafWebRootHelper {
 
   private static final Map<String, String> EXTENSION_MIME_MAP = new HashMap<>();
+  private static final ConcurrentHashMap<String, SafUploadSession> ACTIVE_UPLOADS =
+      new ConcurrentHashMap<>();
+
+  private static final class SafUploadSession {
+    final Uri documentUri;
+    final String savedName;
+    long bytesWritten;
+
+    SafUploadSession(Uri documentUri, String savedName) {
+      this.documentUri = documentUri;
+      this.savedName = savedName;
+      this.bytesWritten = 0;
+    }
+  }
 
   static {
     EXTENSION_MIME_MAP.put("txt", "text/plain; charset=utf-8");
@@ -53,6 +71,27 @@ public final class SafWebRootHelper {
   }
 
   private SafWebRootHelper() {}
+
+  public static final class SafUploadResult {
+    public final int statusCode;
+    public final String jsonBody;
+
+    public SafUploadResult(int statusCode, String jsonBody) {
+      this.statusCode = statusCode;
+      this.jsonBody = jsonBody != null ? jsonBody : "{}";
+    }
+
+    public static SafUploadResult error(int statusCode, String message) {
+      try {
+        JSONObject obj = new JSONObject();
+        obj.put("ok", false);
+        obj.put("error", message != null ? message : "Upload failed.");
+        return new SafUploadResult(statusCode, obj.toString());
+      } catch (Exception e) {
+        return new SafUploadResult(statusCode, "{\"ok\":false,\"error\":\"Upload failed.\"}");
+      }
+    }
+  }
 
   public static final class SafHttpResult {
     public final int statusCode;
@@ -151,6 +190,15 @@ public final class SafWebRootHelper {
 
   public static SafHttpResult resolve(
       Context context, String treeUriString, String rawUriPath, String decodedPath) {
+    return resolve(context, treeUriString, rawUriPath, decodedPath, false);
+  }
+
+  public static SafHttpResult resolve(
+      Context context,
+      String treeUriString,
+      String rawUriPath,
+      String decodedPath,
+      boolean uploadEnabled) {
     if (context == null || !isSafUri(treeUriString)) {
       return SafHttpResult.forError(404);
     }
@@ -191,7 +239,7 @@ public final class SafWebRootHelper {
 
       if (DocumentsContract.Document.MIME_TYPE_DIR.equals(currentMime)) {
         List<ChildEntry> children = listChildren(resolver, treeUri, currentDocId);
-        String html = buildDirectoryListingHtml(rawUriPath, decodedPath, children);
+        String html = buildDirectoryListingHtml(rawUriPath, decodedPath, children, uploadEnabled);
         return SafHttpResult.forDirectory(html);
       } else {
         Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentDocId);
@@ -208,6 +256,126 @@ public final class SafWebRootHelper {
     } catch (Exception e) {
       return SafHttpResult.forError(404);
     }
+  }
+
+  public static SafUploadResult handleUploadChunk(
+      Context context,
+      String treeUriString,
+      String dirPath,
+      String fileName,
+      String uploadId,
+      long offset,
+      long totalSize,
+      boolean isLast,
+      boolean isCancel,
+      byte[] data) {
+    if (context == null || !isSafUri(treeUriString)) {
+      return SafUploadResult.error(404, "SAF web root is not configured.");
+    }
+    try {
+      ContentResolver resolver = context.getContentResolver();
+      if (isCancel) {
+        SafUploadSession removed = ACTIVE_UPLOADS.remove(uploadId);
+        if (removed != null) {
+          try {
+            DocumentsContract.deleteDocument(resolver, removed.documentUri);
+          } catch (Exception ignored) {
+          }
+        }
+        return new SafUploadResult(200, "{\"ok\":true,\"cancelled\":true}");
+      }
+
+      SafUploadSession session;
+      if (offset == 0) {
+        Uri treeUri = Uri.parse(treeUriString);
+        String parentDocId = resolveDirectoryDocId(resolver, treeUri, dirPath);
+        if (parentDocId == null) {
+          return SafUploadResult.error(404, "Target directory does not exist.");
+        }
+        Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId);
+        String mimeType = resolveMimeType(fileName, "application/octet-stream");
+        int semi = mimeType.indexOf(';');
+        if (semi > 0) {
+          mimeType = mimeType.substring(0, semi).trim();
+        }
+        Uri createdUri = DocumentsContract.createDocument(resolver, parentUri, mimeType, fileName);
+        if (createdUri == null) {
+          return SafUploadResult.error(500, "Unable to create document in target folder.");
+        }
+        DocumentFile createdDoc = DocumentFile.fromSingleUri(context, createdUri);
+        String savedName =
+            (createdDoc != null && createdDoc.getName() != null) ? createdDoc.getName() : fileName;
+        session = new SafUploadSession(createdUri, savedName);
+        ACTIVE_UPLOADS.put(uploadId, session);
+      } else {
+        session = ACTIVE_UPLOADS.get(uploadId);
+        if (session == null) {
+          return SafUploadResult.error(409, "Upload session not found.");
+        }
+        if (session.bytesWritten != offset) {
+          return SafUploadResult.error(409, "Upload offset mismatch.");
+        }
+      }
+
+      String mode = (offset == 0) ? "wt" : "wa";
+      try (OutputStream out = resolver.openOutputStream(session.documentUri, mode)) {
+        if (out == null) {
+          ACTIVE_UPLOADS.remove(uploadId);
+          return SafUploadResult.error(500, "Unable to open output stream for upload.");
+        }
+        if (data != null && data.length > 0) {
+          out.write(data);
+          out.flush();
+          session.bytesWritten += data.length;
+        }
+      }
+
+      JSONObject resp = new JSONObject();
+      resp.put("ok", true);
+      resp.put("done", isLast);
+      if (isLast) {
+        ACTIVE_UPLOADS.remove(uploadId);
+        resp.put("savedName", session.savedName);
+        resp.put("bytesWritten", session.bytesWritten);
+      } else {
+        resp.put("offset", session.bytesWritten);
+      }
+      return new SafUploadResult(200, resp.toString());
+    } catch (SecurityException se) {
+      ACTIVE_UPLOADS.remove(uploadId);
+      return SafUploadResult.error(403, "Write permission denied for target folder.");
+    } catch (Exception e) {
+      ACTIVE_UPLOADS.remove(uploadId);
+      return SafUploadResult.error(500, "Failed to write uploaded data.");
+    }
+  }
+
+  private static String resolveDirectoryDocId(
+      ContentResolver resolver, Uri treeUri, String dirPath) {
+    String currentDocId = DocumentsContract.getTreeDocumentId(treeUri);
+    String currentMime = DocumentsContract.Document.MIME_TYPE_DIR;
+    if (dirPath == null || dirPath.isEmpty() || "/".equals(dirPath)) {
+      return currentDocId;
+    }
+    String[] segments = dirPath.split("/");
+    for (String seg : segments) {
+      if (seg == null || seg.isEmpty() || ".".equals(seg)) {
+        continue;
+      }
+      if ("..".equals(seg)) {
+        return null;
+      }
+      if (!DocumentsContract.Document.MIME_TYPE_DIR.equals(currentMime)) {
+        return null;
+      }
+      ChildEntry match = findChildByName(resolver, treeUri, currentDocId, seg);
+      if (match == null) {
+        return null;
+      }
+      currentDocId = match.documentId;
+      currentMime = match.mimeType;
+    }
+    return DocumentsContract.Document.MIME_TYPE_DIR.equals(currentMime) ? currentDocId : null;
   }
 
   private static ChildEntry findChildByName(
@@ -270,36 +438,96 @@ public final class SafWebRootHelper {
   }
 
   private static String buildDirectoryListingHtml(
-      String rawUriPath, String decodedPath, List<ChildEntry> children) {
+      String rawUriPath, String decodedPath, List<ChildEntry> children, boolean uploadEnabled) {
     String safePath = (rawUriPath == null || rawUriPath.isEmpty()) ? "/" : rawUriPath;
     String trailingSlash = safePath.endsWith("/") ? "" : "/";
     String title = escapeHtml((decodedPath == null || decodedPath.isEmpty()) ? "/" : decodedPath);
 
-    StringBuilder sb = new StringBuilder(1024);
-    sb.append("<!DOCTYPE html>\n<html>\n<head>\n")
+    StringBuilder sb = new StringBuilder(2048);
+    sb.append("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n")
         .append("  <meta charset=\"utf-8\">\n")
         .append("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n")
         .append("  <title>").append(title).append("</title>\n")
         .append("  <base href=\"").append(escapeHtml(safePath)).append(trailingSlash).append("\">\n")
-        .append("</head>\n<body>\n")
-        .append("  <h1>").append(title).append("</h1>\n")
-        .append("  <ul>\n");
+        .append("  <style>\n")
+        .append("    :root { color-scheme: light dark; --bg: #f8fafc; --card: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --accent: #2563eb; --accent-bg: #eff6ff; --danger: #dc2626; --ok: #16a34a; }\n")
+        .append("    @media (prefers-color-scheme: dark) { :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f1f5f9; --muted: #94a3b8; --accent: #60a5fa; --accent-bg: #172554; --danger: #f87171; --ok: #4ade80; } }\n")
+        .append("    * { box-sizing: border-box; }\n")
+        .append("    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 20px 16px 40px; }\n")
+        .append("    .wrap { max-width: 820px; margin: 0 auto; }\n")
+        .append("    h1 { font-size: 1.25rem; margin: 0 0 16px; word-break: break-all; }\n")
+        .append("    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; margin-bottom: 16px; }\n")
+        .append("    .upload-box { padding: 18px; }\n")
+        .append("    .dropzone { border: 2px dashed var(--border); border-radius: 12px; padding: 22px 16px; text-align: center; transition: border-color .15s, background .15s; cursor: pointer; }\n")
+        .append("    .dropzone.dragover { border-color: var(--accent); background: var(--accent-bg); }\n")
+        .append("    .dropzone p { margin: 0 0 10px; color: var(--muted); font-size: 0.92rem; }\n")
+        .append("    .btn { display: inline-block; background: var(--accent); color: #fff; border: none; border-radius: 8px; padding: 8px 16px; font-size: 0.9rem; font-weight: 600; cursor: pointer; }\n")
+        .append("    .btn-sm { background: transparent; color: var(--danger); border: 1px solid var(--border); border-radius: 6px; padding: 3px 9px; font-size: 0.8rem; cursor: pointer; }\n")
+        .append("    .queue { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }\n")
+        .append("    .q-item { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font-size: 0.88rem; }\n")
+        .append("    .q-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }\n")
+        .append("    .q-name { font-weight: 600; word-break: break-all; }\n")
+        .append("    .q-meta { color: var(--muted); font-size: 0.8rem; white-space: nowrap; }\n")
+        .append("    progress { width: 100%; height: 8px; accent-color: var(--accent); }\n")
+        .append("    .q-status { margin-top: 4px; font-size: 0.8rem; color: var(--muted); }\n")
+        .append("    .q-status.ok { color: var(--ok); }\n")
+        .append("    .q-status.err { color: var(--danger); }\n")
+        .append("    ul.files { list-style: none; margin: 0; padding: 0; }\n")
+        .append("    ul.files li { border-bottom: 1px solid var(--border); }\n")
+        .append("    ul.files li:last-child { border-bottom: none; }\n")
+        .append("    ul.files a { display: block; padding: 12px 16px; color: var(--text); text-decoration: none; word-break: break-all; }\n")
+        .append("    ul.files a:hover { background: var(--accent-bg); color: var(--accent); }\n")
+        .append("    .empty { padding: 20px 16px; color: var(--muted); text-align: center; font-size: 0.92rem; }\n")
+        .append("  </style>\n</head>\n<body>\n<div class=\"wrap\">\n")
+        .append("  <h1>").append(title).append("</h1>\n");
+
+    if (uploadEnabled) {
+      sb.append("  <div class=\"card upload-box\" id=\"upload-card\" data-dir=\"")
+          .append(title)
+          .append("\">\n")
+          .append("    <div class=\"dropzone\" id=\"dropzone\">\n")
+          .append("      <p>Drag &amp; drop files here to upload to this folder</p>\n")
+          .append("      <button type=\"button\" class=\"btn\" id=\"pick-btn\">Choose Files</button>\n")
+          .append("      <input type=\"file\" id=\"file-input\" multiple hidden>\n")
+          .append("    </div>\n")
+          .append("    <div class=\"queue\" id=\"upload-queue\"></div>\n")
+          .append("  </div>\n");
+    }
+
+    sb.append("  <div class=\"card\">\n    <ul class=\"files\">\n");
 
     if (!"/".equals(decodedPath) && !decodedPath.isEmpty()) {
-      sb.append("    <li><a href=\"../\">../</a></li>\n");
+      sb.append("      <li><a href=\"../\">../</a></li>\n");
     }
 
-    for (ChildEntry entry : children) {
-      String encodedHref = Uri.encode(entry.displayName) + (entry.isDirectory ? "/" : "");
-      String label = escapeHtml(entry.displayName) + (entry.isDirectory ? "/" : "");
-      sb.append("    <li><a href=\"")
-          .append(escapeHtml(encodedHref))
-          .append("\">")
-          .append(label)
-          .append("</a></li>\n");
+    if (children.isEmpty()) {
+      sb.append("      <li class=\"empty\">This folder is empty.</li>\n");
+    } else {
+      for (ChildEntry entry : children) {
+        String encodedHref = Uri.encode(entry.displayName) + (entry.isDirectory ? "/" : "");
+        String label = escapeHtml(entry.displayName) + (entry.isDirectory ? "/" : "");
+        sb.append("      <li><a href=\"")
+            .append(escapeHtml(encodedHref))
+            .append("\">")
+            .append(label)
+            .append("</a></li>\n");
+      }
     }
 
-    sb.append("  </ul>\n</body>\n</html>\n");
+    sb.append("    </ul>\n  </div>\n</div>\n");
+    if (uploadEnabled) {
+      sb.append("<script>\n")
+          .append("(function(){const CHUNK=2*1024*1024,card=document.getElementById('upload-card'),dz=document.getElementById('dropzone'),pb=document.getElementById('pick-btn'),fi=document.getElementById('file-input'),q=document.getElementById('upload-queue'),dir=card.dataset.dir||'/';let active=0,okCnt=0;")
+          .append("function fmt(b){if(b<1024)return b+' B';if(b<1048576)return(b/1024).toFixed(1)+' KB';if(b<1073741824)return(b/1048576).toFixed(1)+' MB';return(b/1073741824).toFixed(2)+' GB';}")
+          .append("async function up(f){const id=Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,10),ac=new AbortController();let can=false;active++;")
+          .append("const it=document.createElement('div');it.className='q-item';const top=document.createElement('div');top.className='q-top';const nm=document.createElement('span');nm.className='q-name';nm.textContent=f.name;const mt=document.createElement('span');mt.className='q-meta';mt.textContent=fmt(f.size);const cb=document.createElement('button');cb.type='button';cb.className='btn-sm';cb.textContent='Cancel';top.append(nm,mt,cb);const pg=document.createElement('progress');pg.max=Math.max(f.size,1);pg.value=0;const st=document.createElement('div');st.className='q-status';st.textContent='Uploading... 0%';it.append(top,pg,st);q.prepend(it);")
+          .append("cb.addEventListener('click',()=>{can=true;ac.abort();cb.disabled=true;});")
+          .append("try{let off=0,tot=f.size;do{const end=Math.min(off+CHUNK,tot),ch=f.slice(off,end),last=end>=tot,qs=new URLSearchParams({dir:dir,name:f.name,uploadId:id,offset:String(off),total:String(tot),done:last?'1':'0'});const r=await fetch('/__api/upload?'+qs,{method:'POST',body:ch,signal:ac.signal});const d=await r.json().catch(()=>({}));if(!r.ok||!d.ok)throw new Error(d.error||('HTTP '+r.status));off=end;pg.value=tot===0?1:off;st.textContent=last?('Uploaded as '+(d.savedName||f.name)):('Uploading... '+Math.round((off/tot)*100)+'%');if(last){st.classList.add('ok');cb.remove();okCnt++;}}while(off<tot);}catch(e){cb.remove();if(can){st.textContent='Cancelled';fetch('/__api/upload?'+new URLSearchParams({dir:dir,uploadId:id,cancel:'1'}),{method:'POST'}).catch(()=>{});}else{st.classList.add('err');st.textContent='Failed: '+(e&&e.message?e.message:'Network error');}}finally{active--;if(active===0&&okCnt>0)setTimeout(()=>location.reload(),600);}}")
+          .append("function go(fl){(async()=>{for(const f of Array.from(fl||[]))await up(f);})();}")
+          .append("pb.addEventListener('click',e=>{e.stopPropagation();fi.click();});dz.addEventListener('click',()=>fi.click());fi.addEventListener('change',()=>{go(fi.files);fi.value='';});dz.addEventListener('dragover',e=>{e.preventDefault();dz.classList.add('dragover');});dz.addEventListener('dragleave',()=>dz.classList.remove('dragover'));dz.addEventListener('drop',e=>{e.preventDefault();dz.classList.remove('dragover');if(e.dataTransfer&&e.dataTransfer.files)go(e.dataTransfer.files);});")
+          .append("})();\n</script>\n");
+    }
+    sb.append("</body>\n</html>\n");
     return sb.toString();
   }
 
