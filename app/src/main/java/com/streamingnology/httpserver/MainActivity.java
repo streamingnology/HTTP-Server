@@ -27,6 +27,7 @@ package com.streamingnology.httpserver;
 
 import android.content.res.Configuration;
 import android.os.Bundle;
+import android.util.Log;
 import android.view.View;
 
 import androidx.annotation.NonNull;
@@ -41,8 +42,10 @@ import androidx.fragment.app.FragmentManager;
 import androidx.fragment.app.FragmentPagerAdapter;
 import androidx.viewpager.widget.ViewPager;
 
+import com.google.android.gms.ads.AdListener;
 import com.google.android.gms.ads.AdRequest;
 import com.google.android.gms.ads.AdView;
+import com.google.android.gms.ads.LoadAdError;
 import com.google.android.gms.ads.MobileAds;
 import com.google.android.material.bottomnavigation.BottomNavigationView;
 
@@ -50,10 +53,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends AppCompatActivity {
 
+  private static final String TAG = "MainActivity";
+
   private ViewPager mViewPager;
   private BottomNavigationView bottomNav;
   private AdView adView;
   private boolean adLoaded = false;
+  private boolean adLoading = false;
+  private boolean isGatheringConsent = false;
 
   private GoogleMobileAdsConsentManager googleMobileAdsConsentManager;
   private final AtomicBoolean isMobileAdsInitializeCalled = new AtomicBoolean(false);
@@ -118,21 +125,54 @@ public class MainActivity extends AppCompatActivity {
         });
 
     adView = findViewById(R.id.ad_view);
+    if (adView != null) {
+      adView.setAdListener(
+          new AdListener() {
+            @Override
+            public void onAdLoaded() {
+              adLoading = false;
+              adLoaded = true;
+              Log.d(TAG, "Banner ad loaded.");
+            }
+
+            @Override
+            public void onAdFailedToLoad(@NonNull LoadAdError loadAdError) {
+              adLoading = false;
+              adLoaded = false;
+              Log.w(TAG, "Banner ad failed to load: " + loadAdError);
+            }
+          });
+    }
 
     googleMobileAdsConsentManager =
         GoogleMobileAdsConsentManager.getInstance(getApplicationContext());
+    requestConsentAndInitializeAds();
+  }
+
+  private void requestConsentAndInitializeAds() {
+    if (googleMobileAdsConsentManager == null || isGatheringConsent) {
+      return;
+    }
+    if (googleMobileAdsConsentManager.canRequestAds()) {
+      initializeMobileAdsSdk();
+    }
+    isGatheringConsent = true;
     googleMobileAdsConsentManager.gatherConsent(
         this,
         consentError -> {
+          isGatheringConsent = false;
+          if (consentError != null) {
+            Log.w(
+                TAG,
+                String.format(
+                    "UMP consent error (%d): %s",
+                    consentError.getErrorCode(), consentError.getMessage()));
+          }
           if (googleMobileAdsConsentManager.canRequestAds()) {
             initializeMobileAdsSdk();
           }
           notifyFragmentsUpdated();
         });
-
-    if (googleMobileAdsConsentManager.canRequestAds()) {
-      initializeMobileAdsSdk();
-    }
   }
 
   private void setupEdgeToEdgeInsets() {
@@ -170,11 +210,11 @@ public class MainActivity extends AppCompatActivity {
   }
 
   private void maybeLoadBannerAd() {
-    if (adView == null || adLoaded || !adsReady) {
+    if (adView == null || adLoaded || adLoading || !adsReady) {
       return;
     }
     if (googleMobileAdsConsentManager != null && googleMobileAdsConsentManager.canRequestAds()) {
-      adLoaded = true;
+      adLoading = true;
       adView.loadAd(new AdRequest.Builder().build());
     }
   }
@@ -201,7 +241,11 @@ public class MainActivity extends AppCompatActivity {
   @Override
   protected void onResume() {
     super.onResume();
-    maybeLoadBannerAd();
+    if (googleMobileAdsConsentManager != null && !googleMobileAdsConsentManager.canRequestAds()) {
+      requestConsentAndInitializeAds();
+    } else {
+      maybeLoadBannerAd();
+    }
     if (adView != null) {
       adView.resume();
     }

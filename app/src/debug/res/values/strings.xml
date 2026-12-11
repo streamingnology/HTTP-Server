@@ -1,0 +1,4 @@
+<resources>
+    <!-- Google official test Banner ad unit ID for debug builds -->
+    <string name="banner_ad_unit_id">ca-app-pub-3940256099942544/6300978111</string>
+</resources>
